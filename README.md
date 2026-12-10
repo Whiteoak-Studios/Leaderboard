@@ -2,7 +2,7 @@
 
 Leaderboard keeps time-windowed global leaderboards for a Roblox experience, on the server. One object holds up to seven boards, each a window over one stat: an hourly, daily, weekly or monthly board that empties at the end of each UTC period, with daily and weekly boards free to choose their own reset time, an all-time board, and rolling boards whose entries expire a fixed time after a player's first write. A game queues amounts in memory as play happens, and the object's automation saves them and reads every board's top rows on an interval.
 
-Each board keeps only its top rows in a MemoryStore sorted map, with every player's running total in a standard DataStore, so its MemoryStore memory stays the same however many players write to it. Values are the exact whole numbers the game counted, every write is atomic across servers, and a failed write keeps its amount queued for the next save.
+Each board keeps only its top rows in a MemoryStore sorted map, with every player's running total in a standard DataStore or, if the game passes a `totals` function, in the game's own per-player data, so its MemoryStore memory stays the same however many players write to it. Values are the exact whole numbers the game counted, every write is atomic across servers, and a failed write keeps its amount queued for the next save.
 
 The package is `fadeluc-123/leaderboard` on Wally, realm `server`, under the Apache 2.0 license. It derives from Arxk's [Leaderboard](https://github.com/arxk/Leaderboard), and `NOTICE` carries that notice.
 
@@ -12,7 +12,7 @@ Add it to the game's `wally.toml` under `[server-dependencies]`:
 
 ```toml
 [server-dependencies]
-Leaderboard = "fadeluc-123/leaderboard@2.0.0"
+Leaderboard = "fadeluc-123/leaderboard@2.1.0"
 ```
 
 Leaderboard depends on `evaera/promise@4.0.0` and `sleitnick/signal@^2`. A game that lists Promise or Signal itself under `[dependencies]` also needs a `[place]` block, or `wally install` stops with "A server or dev dependency is depending on a shared dependency" and leaves a half-written tree:
@@ -79,7 +79,7 @@ end
 
 ## Boards and keys
 
-`Leaderboard.new(boards, automation?)` takes a table mapping each board's name to its storage:
+`Leaderboard.new(boards, automation?, totals?)` takes a table mapping each board's name to its storage:
 
 | Configuration | Board |
 |---|---|
@@ -122,6 +122,8 @@ Here `Daily` starts a new day every day at 14:30 UTC, and `Weekly` a new week ev
 - To change a board's reset time, change its key as well. A board's stores are named by its key, so a new reset time on the old key leaves the current window mixing totals counted under the old schedule with the new one's. A new key starts the board empty on the new schedule.
 
 `automation` is `{ automation = true, interval = seconds, recordCount = n? }`. `interval` is required whenever `automation` is true, and the `Automation` type always asks for it, so a missing interval is a type error before it is a run-time one. 90 to 120 seconds suits most games. `recordCount` is the number of rows each automated read takes, a number or a table by board name, and defaults to 100.
+
+`totals` is optional. Without it the package keeps every player's totals in its own DataStores. With it the game keeps them in its own per-player data, as "Keeping totals in the game's data" below gives.
 
 ## Writing
 
@@ -171,6 +173,32 @@ Both are `sleitnick/signal` signals, with `:Connect`, `:Once` and `:Wait`. A boa
 - Each save writes a player's total first. When the new total belongs on the board, because the board is not full, the total beats the lowest row, or the player is already on it, the save then writes their row, which expires when its window ends. Each read takes the map's top rows, keeps the lowest as the board's cutoff and removes the rows past the slack.
 - A new period opens an empty map, and each player's total starts again from zero in it.
 
+### Keeping totals in the game's data
+
+A game that already saves each player's data in a session-locked profile, as ProfileStore does, can keep the board totals there, so a save writes no DataStore key for them. Pass `new` a third argument, a function that returns the player's table of totals inside their loaded data, or nil when their data is not loaded:
+
+```lua
+local kills = Leaderboard.new({
+	AllTime = "Kills-AllTime-1",
+	Daily = "Kills-Daily-1",
+	KillsWipe = { expirySeconds = 604800, key = "Kills-Wipe-1" },
+}, { automation = true, interval = 90 }, function (userId: number): { [string]: Leaderboard.Total }?
+	local profile = Profiles[userId]
+	return profile and profile.Data.leaderboards
+end)
+```
+
+The profile's template holds `leaderboards = {}`. The package reads and writes that table in place, one record per board key, `{ total = n, window = w }`, where `window` is the period number of a periodic board or the time of a rolling board's first write. The game saves the table with the rest of the profile.
+
+- Every board but `AllTime` keeps its totals in the table. `AllTime` stays one OrderedDataStore, written as before.
+- `:increment` and `:set` change the total in the table at the call, so an amount counted as a player leaves is in their data when it saves. `:increment` still never yields.
+- A save writes a board's row only when the total belongs on it: the board is not full, the total beats its lowest row, or the player is already on it. Every other total costs no write at all. A row whose write fails is written at the next save, from the total the table already holds, and a player who leaves before the save still gets their row.
+- `:set` writes its rows at once and returns a Promise, as before.
+- `:delete` clears the player's records from the table, as well as their rows.
+- `:increment` and `:set` throw when the function returns nil for the player, naming them, and change nothing. Call them only for players whose data is loaded.
+- The table belongs to the game, so this needs one server to hold a player's data at a time and save what the package changed, as ProfileStore's session lock does. Without that lock two servers could each add to their own copy, and one would overwrite the other.
+- A record whose window has ended starts again at the next write. Records for a key the object no longer builds, such as an ended wipe's, stay in the data until the game removes them.
+
 What this costs at scale is a paper estimate, made for 26 boards at 2,000 concurrent players: about 270 kB of MemoryStore memory, rising to about 750 kB at the Sunday rollover until the first reads trim it, and 8% to 21% of the MemoryStore request budget. It does not grow with the number of players who have ever written. The layout stops holding when servers average under about 8 players, since a server's reads cost the same at any size.
 
 ### Data the game owns
@@ -203,7 +231,7 @@ What this costs at scale is a paper estimate, made for 26 boards at 2,000 concur
 
 | Call | Returns | What it does |
 |---|---|---|
-| `Leaderboard.new(boards, automation?)` | `Leaderboard` | Builds an object of 1 to 7 boards, throwing on any configuration it cannot build. |
+| `Leaderboard.new(boards, automation?, totals?)` | `Leaderboard` | Builds an object of 1 to 7 boards, throwing on any configuration it cannot build. `totals` keeps the totals in the game's data. |
 | `:increment(boards, userId, amount)` | nothing | Adds to the queue in memory. Never yields. |
 | `:set(boards, userId, value)` | Promise | Writes a value, or a function of the old value, straight to the stores. |
 | `:save()` | Promise | Writes the queue, at most 30 writes in flight across the server's saves, keeping failed amounts queued. |
@@ -213,7 +241,7 @@ What this costs at scale is a paper estimate, made for 26 boards at 2,000 concur
 | `.updated` | Signal of `{ BoardResult }` | Fires after each automated read. |
 | `.boardUpdated` | Signal of `BoardResult` | Fires once per board after each automated read. |
 
-The exported types are `Leaderboard`, `BoardResult`, `Row`, `BoardConfig` and `Automation`, reached as `Leaderboard.BoardResult` and so on.
+The exported types are `Leaderboard`, `BoardResult`, `Row`, `BoardConfig`, `Automation`, `Total` and `TotalsOf`, reached as `Leaderboard.BoardResult` and so on. `TotalsOf` is the type of `new`'s `totals` function, `(userId: number) -> { [string]: Total }?`.
 
 ## Security
 

@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.1.0
+
+### Added
+
+- `Leaderboard.new` takes an optional third argument, `totals`, a function returning a player's table of board totals inside the game's own per-player data, such as a ProfileStore profile. Given it, every board but `AllTime` keeps its totals there, a save writes no DataStore key for them, and a board's row is written only when the total belongs on the board. The README's "Keeping totals in the game's data" gives the setup and what it assumes, a session lock among them.
+- The types `Total` and `TotalsOf`.
+
+An object built without `totals` works as in 2.0.0, so no game needs to change.
+
 ## 2.0.0
 
 A rewrite of the whole package on luau-lsp's new type checker and Whiteoak's code style. It changes the API and the stored values, so a 1.5.0 key does not read correctly under 2.0.0: give every board a new key. The README's "Moving from 1.5.0" has the full table.
