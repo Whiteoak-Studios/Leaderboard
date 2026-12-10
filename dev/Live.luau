@@ -22,7 +22,6 @@ local INTERVAL: number = 5 -- The automation check's interval, so a read, a save
 local CYCLE_DEADLINE: number = 45 -- Seconds the automation check waits for a tick to show its save
 local EXPIRY_GRACE: number = 5 -- Seconds past a rolling window's end before its row must be gone
 local READ_POLL: number = 1 -- Seconds between reads while a check waits on the stores
-local SETTLE_READS: number = 10 -- Reads a check makes waiting for a write to show
 local NAME_READS: number = 15 -- Reads the names check makes waiting on UserService
 local WRITTEN_AT: string = "RollingWrittenAt" -- The attribute holding when the rolling check wrote
 local SHORTEST_EXPIRY: number = require(ServerPackages.Leaderboard.Constants).MIN_ROLLING_EXPIRY
@@ -44,40 +43,6 @@ local function finish(objects: { Object }, body: () -> (boolean, string)): (bool
 	return Jobs.finish(objects, AWAIT_DEADLINE, body)
 end
 
-local function rowOf(results: { BoardResult }, board: string, userId: number): Row | nil
-	for _, result: BoardResult in results do
-		if result.board == board then
-			for _, row: Row in result.rows do
-				if row.userId == userId then
-					return row
-				end
-			end
-		end
-	end
-
-	return nil
-end
-
---[[
-    Asks look every READ_POLL, SETTLE_READS times at most, until it holds,
-    since a read right after a write can miss the write, and gives its last
-    answer
---]]
-
-local function settle(look: () -> (boolean, string)): (boolean, string)
-	local held: boolean, found: string = look()
-	for _ = 2, SETTLE_READS do
-		if held then
-			break
-		end
-
-		task.wait(READ_POLL)
-		held, found = look()
-	end
-
-	return held, found
-end
-
 --[[
     A write through each store reads back exact: one value set on a
     periodic board, a rolling board and AllTime, read through the package
@@ -94,22 +59,14 @@ function Live.writes(runId: string): (boolean, string)
 		await(object:getAll(Checks.maps(boards))) -- Sets each map's cutoff, so the set writes the rows
 		await(object:set("All", userId, VALUE))
 
-		local exact: boolean, read: string = settle(function (): (boolean, string)
+		local exact: boolean, read: string = Jobs.settle(function (): (boolean, string)
 			local results: { BoardResult } = await(object:getAll("All"))
-			local all: boolean = true
-			local values: { string } = {}
 
-			for name: string in boards do
-				local row: Row? = rowOf(results, name, userId)
-				all = all and row ~= nil and row.value == VALUE
-				table.insert(values, `{name} {row and row.value}`)
-			end
-
-			return all, table.concat(values, ", ")
+			return Checks.readBack(results, boards, userId, VALUE)
 		end)
 
 		local entries: { Entry } = Checks.entries({ boards }, { userId })
-		local stored: boolean, found: string = settle(function (): (boolean, string)
+		local stored: boolean, found: string = Jobs.settle(function (): (boolean, string)
 			return Stores.holds(entries, VALUE)
 		end)
 
@@ -141,7 +98,7 @@ function Live.automation(runId: string): (boolean, string)
 
 			local every: boolean = true
 			for name: string in boards do
-				local row: Row? = rowOf(results, name, userId)
+				local row: Row? = Checks.rowOf(results, name, userId)
 				every = every and row ~= nil and row.value == AMOUNT
 			end
 
@@ -151,7 +108,7 @@ function Live.automation(runId: string): (boolean, string)
 		end)
 
 		object.boardUpdated:Connect(function (result: BoardResult)
-			local row: Row? = rowOf({ result }, result.board, userId)
+			local row: Row? = Checks.rowOf({ result }, result.board, userId)
 			if row and row.value == AMOUNT then
 				fired[result.board] = true
 			end
@@ -209,7 +166,7 @@ function Live.rollingWrite(runId: string): (boolean, string)
 		Jobs.holder:SetAttribute(WRITTEN_AT, writtenAt)
 
 		local entries: { Entry } = Checks.entries({ boards }, { userId })
-		local shown: boolean, found: string = settle(function (): (boolean, string)
+		local shown: boolean, found: string = Jobs.settle(function (): (boolean, string)
 			return Stores.holds(entries, AMOUNT)
 		end)
 
@@ -244,7 +201,7 @@ function Live.rollingCheck(runId: string): (boolean, string)
 		local results: { BoardResult } = await(object:getAll("All"))
 		local row: Row? = nil
 		for name: string in boards do
-			row = row or rowOf(results, name, userId)
+			row = row or Checks.rowOf(results, name, userId)
 		end
 
 		local rows: { Entry } = {}
@@ -278,13 +235,13 @@ function Live.delete(runId: string): (boolean, string)
 		await(object:set("All", userId, AMOUNT))
 
 		local entries: { Entry } = Checks.entries({ boards }, { userId })
-		local stored: boolean, before: string = settle(function (): (boolean, string)
+		local stored: boolean, before: string = Jobs.settle(function (): (boolean, string)
 			return Stores.holds(entries, AMOUNT)
 		end)
 
 		await(object:delete("All", userId))
 
-		local gone: boolean, after: string = settle(function (): (boolean, string)
+		local gone: boolean, after: string = Jobs.settle(function (): (boolean, string)
 			return Stores.holds(entries, nil)
 		end)
 
@@ -316,7 +273,7 @@ function Live.twoServers(runId: string): (boolean, string)
 		await(two:save())
 
 		local entries: { Entry } = Checks.entries({ boards }, { userId })
-		local stored: boolean, found: string = settle(function (): (boolean, string)
+		local stored: boolean, found: string = Jobs.settle(function (): (boolean, string)
 			return Stores.holds(entries, AMOUNT + SECOND_AMOUNT)
 		end)
 
@@ -356,7 +313,7 @@ function Live.names(runId: string): (boolean, string)
 			for _, userId: number in users do
 				local row: Row? = nil
 				for name: string in boards do
-					row = row or rowOf(results, name, userId)
+					row = row or Checks.rowOf(results, name, userId)
 				end
 
 				rows = rows and row ~= nil
@@ -368,7 +325,7 @@ function Live.names(runId: string): (boolean, string)
 		end
 
 		local firstNamed: boolean = false
-		local shown: boolean, first: string = settle(function (): (boolean, string)
+		local shown: boolean, first: string = Jobs.settle(function (): (boolean, string)
 			local rows: boolean, named: boolean, line: string = look()
 			firstNamed = named
 

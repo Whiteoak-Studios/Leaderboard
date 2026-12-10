@@ -1,7 +1,7 @@
 --[[
     The boards and players every live check and benchmark writes under a
-    run, Frontier Zero's three objects' boards, and the entries they leave
-    in each store, safe to require in Edit
+    run, Frontier Zero's three objects' boards, the entries they leave in
+    each store and their rows in a read, safe to require in Edit
 --]]
 
 --!strict
@@ -11,6 +11,7 @@ local ServerPackages = ServerScriptService.ServerPackages
 local Board = require(ServerPackages.Leaderboard.Board)
 local Constants = require(ServerPackages.Leaderboard.Constants)
 local Totals = require(ServerPackages.Leaderboard.Board.Totals)
+local Types = require(ServerPackages.Leaderboard.Config.Types.Leaderboard)
 
 local ROLLING_EXPIRY: number = 3600 -- Each rolling board's window but the rolling check's, short so a stray row goes
 local BASE_USER: number = 2000000000 -- The benchmarks' players count up from it, ten digits as most real ids have
@@ -19,6 +20,8 @@ local CLOSE_FLEET: string = "B3close" -- The label in the keys of the fleet the 
 local WINDOWS: { string } = Constants.WINDOWS
 
 type BoardConfig = Board.BoardConfig
+type BoardResult = Types.BoardResult
+type Row = Types.Row
 type Totals = Totals.Totals
 type Weekday = Board.Weekday
 
@@ -61,6 +64,7 @@ local CHECKS: { [string]: Check } = {
 	close = { boards = { "Wipe", "AllTime" }, users = { 1006 } },
 	queue = { boards = { "Daily" }, users = { 1007 } },
 	trims = { boards = { "Trim" }, users = {} },
+	held = { boards = { "Daily", "Wipe", "AllTime" }, users = { 1008 }, expirySeconds = Constants.MIN_ROLLING_EXPIRY },
 }
 
 -- Frontier Zero's 13 boards for one fleet, as its three objects hold them, each to the slot that names its store.
@@ -176,14 +180,66 @@ function Checks.maps(boards: { [string]: BoardConfig }): { [string]: boolean }
 end
 
 --[[
+    The window a write at the given time counts in on a board with a map,
+    as the package's totals give it
+--]]
+
+function Checks.windowAt(board: string, config: BoardConfig, at: number): number
+	-- Callers pass only boards with a map, which every board but AllTime's key string has
+	local totals: Totals = Board.totalsOf(board, config) :: Totals
+
+	return totals:opens(at)
+end
+
+--[[
     The sorted map holding a board's rows now, named as the package names it
 --]]
 
 function Checks.mapName(board: string, config: BoardConfig): string
-	-- Callers pass only boards with a map, which every board but AllTime's key string has
 	local totals: Totals = Board.totalsOf(board, config) :: Totals
 
-	return totals:map(totals:opens(os.time()))
+	return totals:map(Checks.windowAt(board, config, os.time()))
+end
+
+--[[
+    The player's row on one board in a read, or nil when the read holds none
+--]]
+
+function Checks.rowOf(results: { BoardResult }, board: string, userId: number): Row | nil
+	for _, result: BoardResult in results do
+		if result.board == board then
+			for _, row: Row in result.rows do
+				if row.userId == userId then
+					return row
+				end
+			end
+		end
+	end
+
+	return nil
+end
+
+--[[
+    Whether a read shows the player at the value on every board, and the
+    value each board's row showed
+--]]
+
+function Checks.readBack(
+	results: { BoardResult },
+	boards: { [string]: BoardConfig },
+	userId: number,
+	value: number
+): (boolean, string)
+	local all: boolean = true
+	local values: { string } = {}
+
+	for name: string in boards do
+		local row: Row? = Checks.rowOf(results, name, userId)
+		all = all and row ~= nil and row.value == value
+		table.insert(values, `{name} {row and row.value}`)
+	end
+
+	return all, table.concat(values, ", ")
 end
 
 --[[

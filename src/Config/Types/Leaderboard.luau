@@ -58,6 +58,25 @@ export type BoardResult = {
 	rows: { Row },
 }
 
+--- @interface Total
+--- @within Leaderboard
+--- .total number -- The player's total in the window
+--- .window number -- The period number on a periodic board, or the first write's time on a rolling one
+--- One board's record in the totals a game holds for a player, keyed by
+--- the board's key. The object writes a fresh table on each change
+
+export type Total = {
+	total: number,
+	window: number,
+}
+
+--- @type TotalsOf (userId: number) -> { [string]: Total }?
+--- @within Leaderboard
+--- Gives the table in a game's own data for the player that holds their
+--- board totals, or nil when the game has no data loaded for them
+
+export type TotalsOf = (userId: number) -> { [string]: Total }?
+
 --- @prop updated Signal<{ BoardResult }>
 --- @within Leaderboard
 --- Fires after each automated read with the result of every board that
@@ -75,13 +94,13 @@ export type Fields = {
 	_names: { string }, -- The boards' names, sorted, the order every result comes in
 	_recordCount: { [string]: number }, -- The rows each automated read takes from each board
 	_queue: Queue,
+	_totals: TotalsOf?, -- The game's totals function, nil when the boards' totals stores hold them
 	_thread: thread?, -- The automation's loop, nil without one
 	_destroyed: boolean,
 }
 
 export type Own = {
 	increment: (self: Leaderboard, boards: Targets, userId: number, amount: number) -> (),
-	set: (self: Leaderboard, boards: Targets, userId: number, value: number | (old: number) -> number) -> any,
 	save: (self: Leaderboard) -> any,
 	getAll: (self: Leaderboard, boards: Targets, range: Range?) -> any,
 	delete: (self: Leaderboard, boards: Targets, userId: number) -> any,
@@ -92,6 +111,7 @@ export type Own = {
 }
 
 export type Write = {
+	set: (self: Leaderboard, boards: Targets, userId: number, value: number | (old: number) -> number) -> any,
 	_write: (self: Leaderboard) -> any,
 	_settleAll: (self: Leaderboard, promises: { any }, action: string) -> any,
 }
@@ -102,6 +122,19 @@ export type Read = {
 	_run: (self: Leaderboard, interval: number) -> (),
 }
 
-export type Leaderboard = Fields & Own & Write & Read
+export type Held = {
+	_holding: (self: Leaderboard, method: string, names: { string }, userId: number) -> { [string]: Total }?,
+	_hold: (self: Leaderboard, held: { [string]: Total }, name: string, userId: number, amount: number) -> (),
+	_setHeld: (
+		self: Leaderboard,
+		held: { [string]: Total },
+		name: string,
+		userId: number,
+		transform: (old: number) -> number
+	) -> any,
+	_release: (self: Leaderboard, names: { string }, userId: number) -> (),
+}
+
+export type Leaderboard = Fields & Own & Write & Read & Held
 
 return {}

@@ -13,6 +13,7 @@ local Signal = require(script.Parent.Signal)
 
 local Board = require(script.Board)
 local Constants = require(script.Constants)
+local Held = require(script.Held)
 local Queue = require(script.Queue)
 local Read = require(script.Read)
 local Types = require(script.Config.Types.Leaderboard)
@@ -42,6 +43,8 @@ export type Automation = Types.Automation
 export type BoardResult = Types.BoardResult
 export type Leaderboard = Types.Leaderboard
 export type Row = Types.Row
+export type Total = Types.Total
+export type TotalsOf = Types.TotalsOf
 
 type Board = Board.Board
 type Fields = Types.Fields
@@ -53,17 +56,24 @@ local Live: { [Self]: true } = {} -- Every object built and not yet destroyed, w
 local InFlight: { [any]: Self } = {} -- A promise settling with each save, set and delete in flight, to its object
 
 --- Builds an object over its boards and, given an automation that is on,
---- starts its loop, whose first read runs at once. Throws on no boards, more
---- than 7, a board's configuration `Board` refuses, two boards sharing a
---- key, an automation it cannot run, or a fourth live object, and an object
---- that throws holds no slot
+--- starts its loop, whose first read runs at once. Given `totals`, every
+--- board but `AllTime` keeps its totals in the game's own data and writes
+--- no totals store. Throws on no boards, more than 7, a board's
+--- configuration `Board` refuses, two boards sharing a key, an automation
+--- it cannot run, totals that are not a function, or a fourth live object,
+--- and an object that throws holds no slot
 --- @function new
 --- @within Leaderboard
 --- @param boards { [string]: BoardConfig } -- Each board's name to its storage
 --- @param automation Automation? -- How the object reads and saves on its own, or nil for neither
+--- @param totals TotalsOf? -- The player's table of board totals in the game's data, or nil for the stores
 --- @return Leaderboard
 
-function Leaderboard.new(boards: { [string]: BoardConfig }, automation: Automation?): Self
+function Leaderboard.new(boards: { [string]: BoardConfig }, automation: Automation?, totals: TotalsOf?): Self
+	if totals ~= nil and type(totals) ~= "function" then
+		error(`Leaderboard.new takes its totals as a function of a user id, not a {typeof(totals)}`, 0)
+	end
+
 	local live: number = 0
 	for _ in Live do
 		live += 1
@@ -128,6 +138,7 @@ function Leaderboard.new(boards: { [string]: BoardConfig }, automation: Automati
 		_names = names,
 		_recordCount = amounts,
 		_queue = Queue.new(),
+		_totals = totals,
 		_thread = nil :: thread?,
 		_destroyed = false,
 	}
@@ -143,9 +154,12 @@ function Leaderboard.new(boards: { [string]: BoardConfig }, automation: Automati
 end
 
 --- Adds an amount to each named board's queue for the player, for the
---- next save to write. It never yields and touches no store, so it is safe
+--- next save to write. On an object given `totals`, each board but
+--- `AllTime` adds it to the player's total in the game's table at the call
+--- and queues its row. It never yields and touches no store, so it is safe
 --- thousands of times a frame, and it throws on a board the object does not
---- hold or a bad number, queuing nothing
+--- hold, a bad number, or a player the game holds no totals for, changing
+--- and queuing nothing
 --- @method increment
 --- @within Leaderboard
 --- @param boards "All" | { [string]: true } -- Every board, or a dictionary holding true for each board it targets
@@ -159,61 +173,15 @@ function Leaderboard.increment(self: Self, boards: Targets, userId: number, amou
 	Validate.userId("increment", userId)
 	Validate.count("increment", "an amount", amount)
 
+	local held: { [string]: Total }? = self:_holding("increment", names, userId)
+
 	for _, name: string in names do
-		self._queue:add(userId, name, amount)
-	end
-end
-
---- Writes the value straight to each named board, as a number or as a
---- function given the player's stored value. An `AllTime` board keeps the
---- higher value. A bad number throws at the call, and a function whose
---- return breaks the same rule rejects that board's write. A row whose
---- write fails once the value has landed waits for the next save
---- @method set
---- @within Leaderboard
---- @param boards "All" | { [string]: true } -- Every board, or a dictionary holding true for each board it targets
---- @param userId number -- A whole number; a negative one passes, as Studio's test players have
---- @param value number | (old: number) -> number -- A whole, non-negative number, or a function returning one
---- @return Promise<()> -- Resolves once every write has landed, and rejects once all settle if one failed
-
-function Leaderboard.set(self: Self, boards: Targets, userId: number, value: number | (old: number) -> number): any
-	self:_checkLive("set")
-
-	local names: { string } = Validate.targets("set", self._names, boards)
-	Validate.userId("set", userId)
-
-	local transform: (old: number) -> number
-	if type(value) == "function" then
-		local given: (old: number) -> number = value
-
-		-- Runs inside each store's UpdateAsync, so a bad return fails that write rather than the call
-		transform = function (old: number): number
-			local returned: number = given(old)
-			Validate.count("set", "a value", returned)
-
-			return returned
-		end
-	else
-		local fixed: number = value
-		Validate.count("set", "a value", fixed)
-
-		transform = function (): number
-			return fixed
+		if held and self._boards[name]:keepsTotals() then
+			self:_hold(held, name, userId, amount)
+		else
+			self._queue:add(userId, name, amount)
 		end
 	end
-
-	local writes: { any } = {}
-	for _, name: string in names do
-		-- A value that landed with its row missed queues 0, so the next save writes the row
-		local write: any = self._boards[name]:update(userId, transform):andThen(function (_: number, missed: boolean?)
-			if missed then
-				self._queue:add(userId, name, 0)
-			end
-		end)
-		table.insert(writes, write)
-	end
-
-	return self:_track(self:_settleAll(writes, `set {userId}'s value`))
 end
 
 --- Writes everything queued to the stores, taking the queue as its writes
@@ -256,7 +224,9 @@ end
 
 --- Takes a player off each named board: waits for this object's writes in
 --- flight to settle, then deletes the player's queued amount and their
---- stored entries, so no failed write's amount can bring them back
+--- stored entries, so no failed write's amount can bring them back. On an
+--- object given `totals`, each board but `AllTime` also clears the player's
+--- record from the game's table, when it gives one, and removes their row
 --- @method delete
 --- @within Leaderboard
 --- @param boards "All" | { [string]: true } -- Every board, or a dictionary holding true for each board it targets
@@ -272,6 +242,8 @@ function Leaderboard.delete(self: Self, boards: Targets, userId: number): any
 		for _, name: string in names do
 			self._queue:delete(userId, name)
 		end
+
+		self:_release(names, userId)
 	end
 
 	-- Deleted now, so a save starting while the delete waits cannot take the amount, and again once the
@@ -283,7 +255,9 @@ function Leaderboard.delete(self: Self, boards: Targets, userId: number): any
 
 		local removals: { any } = {}
 		for _, name: string in names do
-			local removal: any = self._boards[name]:delete(userId)
+			local board: Board = self._boards[name]
+			local removal: any = (self._totals and board:keepsTotals()) and board:deleteRow(userId)
+				or board:delete(userId)
 			table.insert(removals, removal)
 		end
 
@@ -383,10 +357,12 @@ game:BindToClose(function ()
 	Promise.allSettled(works):await()
 end)
 
-local _: Types.Own, _: Types.Write, _: Types.Read = Leaderboard, Write, Read
+local _: Types.Own, _: Types.Write, _: Types.Read, _: Types.Held = Leaderboard, Write, Read, Held
+local _: typeof(Write), _: typeof(Read), _: typeof(Held) = {} :: Types.Write, {} :: Types.Read, {} :: Types.Held
 
--- The saves and the reads are a sibling each, merged onto the class, and a name defined twice is a bug
-local parts: { any } = { Write, Read }
+-- The writes, the reads and the totals a game holds are a sibling each, merged onto the class, and a name
+-- defined twice is a bug
+local parts: { any } = { Write, Read, Held }
 
 for _, part: any in parts do
 	for name: string, method: any in part do
