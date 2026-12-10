@@ -71,20 +71,29 @@ end
 
 function Totals.update(self: Self, userId: number, transform: (old: number) -> number): any
 	local now: number = os.time()
-	local opened: number = self:opens(now)
 
 	return Promise.try(function (): Record
 		local store: DataStore = DataStoreService:GetDataStore(self._key)
 		local record: Record = store:UpdateAsync(`{userId}`, function (stored: Record?): Record
-			if stored and self:ends(stored.window) > now then
-				return { total = transform(stored.total), window = stored.window }
-			end
-
-			return { total = transform(0), window = opened }
+			return self:apply(stored, now, transform)
 		end)
 
 		return record
 	end)
+end
+
+--[[
+    The record a write at the given time leaves, in a fresh table: the
+    transform run on the stored total while its window is open, or on 0 in
+    the window the time opens once it has ended or nothing is stored
+--]]
+
+function Totals.apply(self: Self, stored: Record?, now: number, transform: (old: number) -> number): Record
+	if stored and self:ends(stored.window) > now then
+		return { total = transform(stored.total), window = stored.window }
+	end
+
+	return { total = transform(0), window = self:opens(now) }
 end
 
 function Totals.delete(self: Self, userId: number): any

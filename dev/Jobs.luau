@@ -11,6 +11,8 @@ local ServerPackages = ServerScriptService.ServerPackages
 local RESULT_WAIT: number = 20 -- Seconds a call waits on its job before answering that it still runs
 local RESULT_POLL: number = 0.5 -- Seconds between looks at a job's result
 local RUNNING: string = "RUNNING" -- How a job's result starts until the job ends
+local SETTLE_READS: number = 10 -- Reads a check makes at most while it waits for a write to show
+local SETTLE_POLL: number = 1 -- Seconds between them
 
 type Destroyable = { destroy: (self: any) -> any } -- A Leaderboard object, as far as finish needs one
 
@@ -80,6 +82,26 @@ end
 
 function Jobs.await(promise: any, deadline: number): any
 	return promise:timeout(deadline):expect()
+end
+
+--[[
+    Asks look every SETTLE_POLL, SETTLE_READS times at most, until it holds,
+    since a read right after a write can miss the write, and gives its last
+    answer
+--]]
+
+function Jobs.settle(look: () -> (boolean, string)): (boolean, string)
+	local held: boolean, found: string = look()
+	for _ = 2, SETTLE_READS do
+		if held then
+			break
+		end
+
+		task.wait(SETTLE_POLL)
+		held, found = look()
+	end
+
+	return held, found
 end
 
 --[[

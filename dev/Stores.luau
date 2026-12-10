@@ -268,14 +268,18 @@ end
 --[[
     Deletes everything the live checks and the planted Script wrote under
     the run, with the shutdown fleet's players when players is above 0,
-    then clears the Script's attributes
+    reads each entry back as gone, then clears the Script's attributes
 --]]
 
 function Stores.sweep(runId: string, players: number): (boolean, string)
-	local removed: boolean, line: string = Stores.delete(Checks.written(runId, players))
+	local entries: { Entry } = Checks.written(runId, players)
+	local removed: boolean, line: string = Stores.delete(entries)
+	local gone: boolean, found: string = Stores.holds(entries, nil)
 	Jobs.clear()
 
-	return removed, `the sweep {line}, and cleared the Script's attributes`
+	local after: string = gone and "each read back nil" or `not each read back nil: {found}`
+
+	return removed and gone, `the sweep {line}, {after}, and cleared the Script's attributes`
 end
 
 return Stores

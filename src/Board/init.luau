@@ -249,14 +249,63 @@ function Board.update(self: Self, userId: number, transform: (old: number) -> nu
 	end
 
 	return totals:update(userId, transform):andThen(function (record: Record): any
-		local map: string = totals:map(record.window)
-		local ends: number = totals:ends(record.window)
-
-		return TopRows.write(self._cut, map, userId, record.total, ends)
-			:andThen(function (missed: boolean): (number, boolean)
-				return record.total, missed
-			end)
+		return self:writeRow(userId, record.total, record.window):andThen(function (missed: boolean): (number, boolean)
+			return record.total, missed
+		end)
 	end)
+end
+
+--[[
+    Whether the board keeps totals, which every board but AllTime does
+--]]
+
+function Board.keepsTotals(self: Self): boolean
+	return self._totals ~= nil
+end
+
+--[[
+    Writes the player's next record into the totals a game holds for them,
+    a fresh table under the board's key, from the transform run on their
+    total in the current window, or on 0 once its window has ended. Returns
+    the record, and a transform that throws leaves the totals as they were
+--]]
+
+function Board.hold(self: Self, held: { [string]: Record }, transform: (old: number) -> number): Record
+	local totals: Totals = assert(self._totals, "AllTime keeps only its ordered store's values, so it holds no totals")
+	local record: Record = totals:apply(held[self._key], os.time(), transform)
+	held[self._key] = record
+
+	return record
+end
+
+--[[
+    Clears the player's record from the totals a game holds for them
+--]]
+
+function Board.release(self: Self, held: { [string]: Record })
+	held[self._key] = nil
+end
+
+--[[
+    Writes a player's row for a total in its window when it belongs on the
+    board, with the time left in that window as its expiry. Always resolves,
+    with whether the row missed, and a window that has ended writes nothing
+--]]
+
+function Board.writeRow(self: Self, userId: number, total: number, window: number): any
+	local totals: Totals = assert(self._totals, "AllTime keeps only its ordered store's values, so it has no rows")
+
+	return TopRows.write(self._cut, totals:map(window), userId, total, totals:ends(window))
+end
+
+--[[
+    Deletes the player's row in the current window, leaving their total
+--]]
+
+function Board.deleteRow(self: Self, userId: number): any
+	local totals: Totals = assert(self._totals, "AllTime keeps only its ordered store's values, so it has no rows")
+
+	return TopRows.delete(totals:map(totals:opens(os.time())), userId)
 end
 
 --[[
